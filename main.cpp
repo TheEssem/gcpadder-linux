@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <ifaddrs.h>
@@ -50,7 +51,7 @@ enum {
 const int MAX_EFFECTS = 16;
 
 struct Effect {
-  bool strong;     // has a non-zero magnitude
+  uint8_t strength; // 0 to 255
   int length;      // ms, 0 = until stopped
   int64_t until;   // -1 = until stopped, 0 = not playing
 } effects[MAX_EFFECTS];
@@ -88,8 +89,10 @@ void handle_ff(int fd) {
       if (ioctl(fd, UI_BEGIN_FF_UPLOAD, &up) < 0) continue;
       int id = up.effect.id;
       if (id >= 0 && id < MAX_EFFECTS) {
-        effects[id].strong = up.effect.u.rumble.strong_magnitude ||
-                             up.effect.u.rumble.weak_magnitude;
+        int mag = std::max(up.effect.u.rumble.strong_magnitude,
+                           up.effect.u.rumble.weak_magnitude);
+        // 0..65535 -> 0..255, rounding up so weak effects are not lost
+        effects[id].strength = (mag + 256) / 257;
         effects[id].length = up.effect.replay.length;
       }
       up.retval = 0;
@@ -111,11 +114,12 @@ void handle_ff(int fd) {
   }
 }
 
-bool rumble_wanted() {
+uint8_t rumble_strength() {
   int64_t now = now_ms();
+  uint8_t best = 0;
   for (const Effect& e : effects)
-    if (e.strong && (e.until == -1 || e.until > now)) return true;
-  return false;
+    if (e.until == -1 || e.until > now) best = std::max(best, e.strength);
+  return best;
 }
 
 int resolve_helper(const char* hostname, int family, const char* service,
@@ -197,7 +201,7 @@ int main(int argc, char* argv[]) {
 
   std::cout << result << " bytes sent" << std::endl;
 
-  bool motor = false;
+  uint8_t motor = 0;
   int64_t lastSent = 0;
 
   while (true) {
@@ -210,10 +214,9 @@ int main(int argc, char* argv[]) {
     if (fds[1].revents & POLLIN) handle_ff(ui);
 
     // send on every change, and repeat while on so the Wii does not time out
-    bool want = rumble_wanted();
+    uint8_t want = rumble_strength();
     if (want != motor || (want && now_ms() - lastSent >= 100)) {
-      uint8_t msg = want;
-      sendto(sock, &msg, 1, 0, (sockaddr*)&addrDest, sizeof(sockaddr_in));
+      sendto(sock, &want, 1, 0, (sockaddr*)&addrDest, sizeof(sockaddr_in));
       motor = want;
       lastSent = now_ms();
     }
