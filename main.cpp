@@ -151,8 +151,8 @@ int main(int argc, char* argv[]) {
   setup_axis(ui, ABS_Y, -100, 100, 10);
   setup_axis(ui, ABS_RX, -100, 100, 10);
   setup_axis(ui, ABS_RY, -100, 100, 10);
-  setup_axis(ui, ABS_HAT1X, 0, 210, 0);
-  setup_axis(ui, ABS_HAT1Y, 0, 210, 0);
+  setup_axis(ui, ABS_RZ, 0, 210, 0);
+  setup_axis(ui, ABS_Z, 0, 210, 0);
 
   ioctl(ui, UI_SET_EVBIT, EV_KEY);
   for (int key : {BTN_SOUTH, BTN_EAST, BTN_NORTH, BTN_WEST, BTN_Z, BTN_TL,
@@ -230,8 +230,8 @@ int main(int argc, char* argv[]) {
     emit(ui, EV_ABS, ABS_Y, -paddata.stickY);
     emit(ui, EV_ABS, ABS_RX, paddata.substickX);
     emit(ui, EV_ABS, ABS_RY, -paddata.substickY);
-    emit(ui, EV_ABS, ABS_HAT1X, paddata.triggerR);
-    emit(ui, EV_ABS, ABS_HAT1Y, paddata.triggerL);
+    emit(ui, EV_ABS, ABS_RZ, paddata.triggerR);
+    emit(ui, EV_ABS, ABS_Z, paddata.triggerL);
 
     emit(ui, EV_KEY, BTN_SOUTH,
                                 (paddata.buttons & A) == A ? 1 : 0);
