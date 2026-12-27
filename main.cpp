@@ -1,9 +1,12 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <ifaddrs.h>
-#include <libevdev/libevdev-uinput.h>
-#include <libevdev/libevdev.h>
-#include <memory.h>
+#include <fcntl.h>
+#include <linux/uinput.h>
+#include <poll.h>
+#include <sys/ioctl.h>
+#include <time.h>
+#include <string.h>
 #include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -44,6 +47,77 @@ enum {
 #define IP_ADDR "192.168.1.115"
 #define PORT "2477"
 
+const int MAX_EFFECTS = 16;
+
+struct Effect {
+  bool strong;     // has a non-zero magnitude
+  int length;      // ms, 0 = until stopped
+  int64_t until;   // -1 = until stopped, 0 = not playing
+} effects[MAX_EFFECTS];
+
+int64_t now_ms() {
+  timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return t.tv_sec * 1000LL + t.tv_nsec / 1000000;
+}
+
+void emit(int fd, int type, int code, int value) {
+  input_event ev = {};
+  ev.type = type;
+  ev.code = code;
+  ev.value = value;
+  if (write(fd, &ev, sizeof(ev)) != sizeof(ev)) perror("write uinput");
+}
+
+void setup_axis(int fd, int code, int min, int max, int flat) {
+  uinput_abs_setup abs = {};
+  abs.code = code;
+  abs.absinfo.minimum = min;
+  abs.absinfo.maximum = max;
+  abs.absinfo.flat = flat;
+  ioctl(fd, UI_SET_ABSBIT, code);
+  ioctl(fd, UI_ABS_SETUP, &abs);
+}
+
+void handle_ff(int fd) {
+  input_event ev;
+  while (read(fd, &ev, sizeof(ev)) == sizeof(ev)) {
+    if (ev.type == EV_UINPUT && ev.code == UI_FF_UPLOAD) {
+      uinput_ff_upload up = {};
+      up.request_id = ev.value;
+      if (ioctl(fd, UI_BEGIN_FF_UPLOAD, &up) < 0) continue;
+      int id = up.effect.id;
+      if (id >= 0 && id < MAX_EFFECTS) {
+        effects[id].strong = up.effect.u.rumble.strong_magnitude ||
+                             up.effect.u.rumble.weak_magnitude;
+        effects[id].length = up.effect.replay.length;
+      }
+      up.retval = 0;
+      ioctl(fd, UI_END_FF_UPLOAD, &up);
+    } else if (ev.type == EV_UINPUT && ev.code == UI_FF_ERASE) {
+      uinput_ff_erase er = {};
+      er.request_id = ev.value;
+      if (ioctl(fd, UI_BEGIN_FF_ERASE, &er) < 0) continue;
+      if (er.effect_id < MAX_EFFECTS) effects[er.effect_id] = {};
+      er.retval = 0;
+      ioctl(fd, UI_END_FF_ERASE, &er);
+    } else if (ev.type == EV_FF && ev.code < MAX_EFFECTS) {
+      Effect& e = effects[ev.code];
+      if (ev.value <= 0)
+        e.until = 0;
+      else
+        e.until = e.length ? now_ms() + (int64_t)e.length * ev.value : -1;
+    }
+  }
+}
+
+bool rumble_wanted() {
+  int64_t now = now_ms();
+  for (const Effect& e : effects)
+    if (e.strong && (e.until == -1 || e.until > now)) return true;
+  return false;
+}
+
 int resolve_helper(const char* hostname, int family, const char* service,
                    sockaddr_storage* pAddr) {
   int result;
@@ -66,88 +140,34 @@ int main(int argc, char* argv[]) {
   int rc = 1;
   int sock = socket(AF_INET, SOCK_DGRAM, 0);
 
-  struct input_absinfo absx;
-  absx.flat = 10;
-  absx.fuzz = 0;
-  absx.value = 0;
-  absx.minimum = -100;
-  absx.maximum = 100;
-  absx.resolution = 0;
-  struct input_absinfo absy;
-  absy.flat = 10;
-  absy.fuzz = 0;
-  absy.value = 0;
-  absy.minimum = -100;
-  absy.maximum = 100;
-  absy.resolution = 0;
-  struct input_absinfo absrx;
-  absrx.flat = 10;
-  absrx.fuzz = 0;
-  absrx.value = 0;
-  absrx.minimum = -100;
-  absrx.maximum = 100;
-  absrx.resolution = 0;
-  struct input_absinfo absry;
-  absry.flat = 10;
-  absry.fuzz = 0;
-  absry.value = 0;
-  absry.minimum = -100;
-  absry.maximum = 100;
-  absry.resolution = 0;
-  struct input_absinfo abslt;
-  abslt.flat = 0;
-  abslt.fuzz = 0;
-  abslt.value = 0;
-  abslt.minimum = 0;
-  abslt.maximum = 210;
-  abslt.resolution = 0;
-  struct input_absinfo absrt;
-  absrt.flat = 0;
-  absrt.fuzz = 0;
-  absrt.value = 0;
-  absrt.minimum = 0;
-  absrt.maximum = 210;
-  absrt.resolution = 0;
+  int ui = open("/dev/uinput", O_RDWR | O_NONBLOCK);
+  if (ui < 0) {
+    perror("open /dev/uinput");
+    exit(1);
+  }
 
-  struct libevdev* dev = libevdev_new();
-  struct libevdev_uinput* uidev;
-  libevdev_set_name(dev, "Nintendo GameCube Controller");
+  ioctl(ui, UI_SET_EVBIT, EV_ABS);
+  setup_axis(ui, ABS_X, -100, 100, 10);
+  setup_axis(ui, ABS_Y, -100, 100, 10);
+  setup_axis(ui, ABS_RX, -100, 100, 10);
+  setup_axis(ui, ABS_RY, -100, 100, 10);
+  setup_axis(ui, ABS_HAT1X, 0, 210, 0);
+  setup_axis(ui, ABS_HAT1Y, 0, 210, 0);
 
-  libevdev_enable_event_type(dev, EV_ABS);
-  libevdev_enable_event_code(dev, EV_ABS, ABS_X, &absx);
-  libevdev_set_abs_info(dev, ABS_X, &absx);
-  libevdev_enable_event_code(dev, EV_ABS, ABS_Y, &absy);
-  libevdev_set_abs_info(dev, ABS_Y, &absy);
-  libevdev_enable_event_code(dev, EV_ABS, ABS_RX, &absrx);
-  libevdev_set_abs_info(dev, ABS_RX, &absrx);
-  libevdev_enable_event_code(dev, EV_ABS, ABS_RY, &absry);
-  libevdev_set_abs_info(dev, ABS_RY, &absry);
-  libevdev_enable_event_code(dev, EV_ABS, ABS_HAT1X, &absrt);
-  libevdev_set_abs_info(dev, ABS_HAT1X, &absrt);
-  libevdev_enable_event_code(dev, EV_ABS, ABS_HAT1Y, &abslt);
-  libevdev_set_abs_info(dev, ABS_HAT1Y, &abslt);
+  ioctl(ui, UI_SET_EVBIT, EV_KEY);
+  for (int key : {BTN_SOUTH, BTN_EAST, BTN_NORTH, BTN_WEST, BTN_Z, BTN_TL,
+                  BTN_TR, BTN_START, BTN_DPAD_UP, BTN_DPAD_DOWN,
+                  BTN_DPAD_LEFT, BTN_DPAD_RIGHT})
+    ioctl(ui, UI_SET_KEYBIT, key);
 
-  libevdev_enable_event_type(dev, EV_KEY);
-  libevdev_enable_event_code(dev, EV_KEY, BTN_SOUTH, NULL);
-  libevdev_enable_event_code(dev, EV_KEY, BTN_EAST, NULL);
-  libevdev_enable_event_code(dev, EV_KEY, BTN_NORTH, NULL);
-  libevdev_enable_event_code(dev, EV_KEY, BTN_WEST, NULL);
-  libevdev_enable_event_code(dev, EV_KEY, BTN_Z, NULL);
-  libevdev_enable_event_code(dev, EV_KEY, BTN_TL, NULL);
-  libevdev_enable_event_code(dev, EV_KEY, BTN_TR, NULL);
-  libevdev_enable_event_code(dev, EV_KEY, BTN_START, NULL);
-  libevdev_enable_event_code(dev, EV_KEY, BTN_DPAD_UP, NULL);
-  libevdev_enable_event_code(dev, EV_KEY, BTN_DPAD_DOWN, NULL);
-  libevdev_enable_event_code(dev, EV_KEY, BTN_DPAD_LEFT, NULL);
-  libevdev_enable_event_code(dev, EV_KEY, BTN_DPAD_RIGHT, NULL);
+  ioctl(ui, UI_SET_EVBIT, EV_FF);
+  ioctl(ui, UI_SET_FFBIT, FF_RUMBLE);
 
-  std::cout << absx.maximum << "\n";
-
-  result = libevdev_uinput_create_from_device(dev, LIBEVDEV_UINPUT_OPEN_MANAGED,
-                                              &uidev);
-  if (result != 0) {
-    int lasterror = errno;
-    std::cout << "error on creating uinput device: " << strerror(lasterror);
+  uinput_setup setup = {};
+  strcpy(setup.name, "Nintendo GameCube Controller");
+  setup.ff_effects_max = MAX_EFFECTS;
+  if (ioctl(ui, UI_DEV_SETUP, &setup) < 0 || ioctl(ui, UI_DEV_CREATE) < 0) {
+    perror("create uinput device");
     exit(1);
   }
 
@@ -161,7 +181,7 @@ int main(int argc, char* argv[]) {
   }
 
   sockaddr_storage addrDest = {};
-  result = resolve_helper(IP_ADDR, AF_INET, PORT, &addrDest);
+  result = resolve_helper(argc > 1 ? argv[1] : IP_ADDR, AF_INET, PORT, &addrDest);
   if (result != 0) {
     int lasterror = errno;
     std::cout << "error: " << lasterror;
@@ -177,7 +197,28 @@ int main(int argc, char* argv[]) {
 
   std::cout << result << " bytes sent" << std::endl;
 
+  bool motor = false;
+  int64_t lastSent = 0;
+
   while (true) {
+    pollfd fds[2] = {{sock, POLLIN, 0}, {ui, POLLIN, 0}};
+    if (poll(fds, 2, 20) < 0) {
+      perror("poll");
+      exit(1);
+    }
+
+    if (fds[1].revents & POLLIN) handle_ff(ui);
+
+    // send on every change, and repeat while on so the Wii does not time out
+    bool want = rumble_wanted();
+    if (want != motor || (want && now_ms() - lastSent >= 100)) {
+      uint8_t msg = want;
+      sendto(sock, &msg, 1, 0, (sockaddr*)&addrDest, sizeof(sockaddr_in));
+      motor = want;
+      lastSent = now_ms();
+    }
+
+    if (!(fds[0].revents & POLLIN)) continue;
     result = recv(sock, &paddata, 8, 0);
     if (result == -1) {
       int lasterror = errno;
@@ -185,41 +226,39 @@ int main(int argc, char* argv[]) {
       exit(1);
     }
 
-    std::cout << "Buttons pressed: " << paddata.buttons << "\n";
+    emit(ui, EV_ABS, ABS_X, paddata.stickX);
+    emit(ui, EV_ABS, ABS_Y, -paddata.stickY);
+    emit(ui, EV_ABS, ABS_RX, paddata.substickX);
+    emit(ui, EV_ABS, ABS_RY, -paddata.substickY);
+    emit(ui, EV_ABS, ABS_HAT1X, paddata.triggerR);
+    emit(ui, EV_ABS, ABS_HAT1Y, paddata.triggerL);
 
-    libevdev_uinput_write_event(uidev, EV_ABS, ABS_X, paddata.stickX);
-    libevdev_uinput_write_event(uidev, EV_ABS, ABS_Y, -paddata.stickY);
-    libevdev_uinput_write_event(uidev, EV_ABS, ABS_RX, paddata.substickX);
-    libevdev_uinput_write_event(uidev, EV_ABS, ABS_RY, -paddata.substickY);
-    libevdev_uinput_write_event(uidev, EV_ABS, ABS_HAT1X, paddata.triggerR);
-    libevdev_uinput_write_event(uidev, EV_ABS, ABS_HAT1Y, paddata.triggerL);
-
-    libevdev_uinput_write_event(uidev, EV_KEY, BTN_SOUTH,
+    emit(ui, EV_KEY, BTN_SOUTH,
                                 (paddata.buttons & A) == A ? 1 : 0);
-    libevdev_uinput_write_event(uidev, EV_KEY, BTN_EAST,
+    emit(ui, EV_KEY, BTN_EAST,
                                 (paddata.buttons & X) == X ? 1 : 0);
-    libevdev_uinput_write_event(uidev, EV_KEY, BTN_NORTH,
+    emit(ui, EV_KEY, BTN_NORTH,
                                 (paddata.buttons & Y) == Y ? 1 : 0);
-    libevdev_uinput_write_event(uidev, EV_KEY, BTN_WEST,
+    emit(ui, EV_KEY, BTN_WEST,
                                 (paddata.buttons & B) == B ? 1 : 0);
-    libevdev_uinput_write_event(uidev, EV_KEY, BTN_Z,
+    emit(ui, EV_KEY, BTN_Z,
                                 (paddata.buttons & Z) == Z ? 1 : 0);
-    libevdev_uinput_write_event(uidev, EV_KEY, BTN_TL,
+    emit(ui, EV_KEY, BTN_TL,
                                 (paddata.buttons & TRIG_L) == TRIG_L ? 1 : 0);
-    libevdev_uinput_write_event(uidev, EV_KEY, BTN_TR,
+    emit(ui, EV_KEY, BTN_TR,
                                 (paddata.buttons & TRIG_R) == TRIG_R ? 1 : 0);
-    libevdev_uinput_write_event(uidev, EV_KEY, BTN_START,
+    emit(ui, EV_KEY, BTN_START,
                                 (paddata.buttons & START) == START ? 1 : 0);
-    libevdev_uinput_write_event(uidev, EV_KEY, BTN_DPAD_UP,
+    emit(ui, EV_KEY, BTN_DPAD_UP,
                                 (paddata.buttons & D_UP) == D_UP ? 1 : 0);
-    libevdev_uinput_write_event(uidev, EV_KEY, BTN_DPAD_DOWN,
+    emit(ui, EV_KEY, BTN_DPAD_DOWN,
                                 (paddata.buttons & D_DOWN) == D_DOWN ? 1 : 0);
-    libevdev_uinput_write_event(uidev, EV_KEY, BTN_DPAD_LEFT,
+    emit(ui, EV_KEY, BTN_DPAD_LEFT,
                                 (paddata.buttons & D_LEFT) == D_LEFT ? 1 : 0);
-    libevdev_uinput_write_event(uidev, EV_KEY, BTN_DPAD_RIGHT,
+    emit(ui, EV_KEY, BTN_DPAD_RIGHT,
                                 (paddata.buttons & D_RIGHT) == D_RIGHT ? 1 : 0);
 
-    libevdev_uinput_write_event(uidev, EV_SYN, SYN_REPORT, 0);
+    emit(ui, EV_SYN, SYN_REPORT, 0);
   }
 
   return 0;
